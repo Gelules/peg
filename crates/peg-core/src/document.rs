@@ -118,7 +118,8 @@ impl Document {
     }
 
     /// Bytes to write to disk: a full rewrite without unreferenced objects (so replaced text is
-    /// really gone), or an incremental update for fragile documents.
+    /// really gone), or an incremental update for fragile documents. Call
+    /// [`Document::mark_saved`] once they are safely written.
     pub fn save(&mut self) -> Result<Vec<u8>> {
         let out = if self.fragile {
             self.bytes()?.as_ref().clone()
@@ -132,8 +133,11 @@ impl Document {
             doc.save_to(&mut out)?;
             out
         };
-        self.saved_version = self.version;
         Ok(out)
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_version = self.version;
     }
 
     fn incremental(&self) -> Result<Vec<u8>> {
@@ -417,6 +421,8 @@ pub(crate) mod tests {
         assert!(doc.redo());
         assert!(doc.pdf().get_object(id).is_ok());
         let saved = doc.save().unwrap();
+        assert!(doc.is_modified());
+        doc.mark_saved();
         assert!(!doc.is_modified());
         assert!(lopdf::Document::load_mem(&saved).is_ok());
     }

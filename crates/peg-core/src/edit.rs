@@ -200,7 +200,7 @@ fn write_tokens(out: &mut Vec<u8>, toks: &[Tok], items: &[&Item], glyphs: &[(usi
         Number(Vec<u8>),
     }
     let mut pieces: Vec<Piece> = Vec::new();
-    let mut hex = |pieces: &mut Vec<Piece>, bytes: &[u8]| match pieces.last_mut() {
+    let hex = |pieces: &mut Vec<Piece>, bytes: &[u8]| match pieces.last_mut() {
         Some(Piece::Hex(h)) => h.extend_from_slice(bytes),
         _ => pieces.push(Piece::Hex(bytes.to_vec())),
     };
