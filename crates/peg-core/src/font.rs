@@ -36,6 +36,8 @@ pub struct Font {
     pub descent: f64,
     /// The font program is in the file (otherwise viewers substitute a font).
     pub embedded: bool,
+    /// FontDescriptor flags (1 FixedPitch, 2 Serif, 64 Italic, 1 << 18 ForceBold…).
+    pub flags: u32,
     /// Composite fonts: (byte length, first code, last code) of each codespace range.
     codespace: Vec<(usize, u32, u32)>,
     /// Composite fonts whose CMap is not Identity: code to CID.
@@ -78,6 +80,7 @@ impl Font {
             ascent: descriptor.and_then(|d| get_num(doc, d, b"Ascent")).filter(|a| *a > 0.0).unwrap_or(750.0),
             descent: descriptor.and_then(|d| get_num(doc, d, b"Descent")).filter(|d| *d < 0.0).unwrap_or(-250.0),
             embedded: file.is_some(),
+            flags: descriptor.and_then(|d| get_num(doc, d, b"Flags")).map_or(0, |f| f as u32),
             codespace: Vec::new(),
             cids: None,
             widths: HashMap::new(),

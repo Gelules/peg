@@ -499,8 +499,15 @@ impl Peg {
                 let Some(e) = self.editing.take() else { return };
                 let (Some(open), Some(Some(page))) = (&mut self.doc, self.texts.get(&e.page)) else { return };
                 match edit::replace_text(&mut open.doc, page, e.run, &e.text) {
-                    Ok(()) => {
-                        self.status = self.t.edit_text_hint.to_owned();
+                    Ok(substitution) => {
+                        self.status = match substitution {
+                            Some(s) if !s.exact => {
+                                let font = peg_core::font::strip_subset(&page.runs[e.run].font.base_font).to_owned();
+                                let chars: String = s.chars.iter().flat_map(|c| [*c, ' ']).collect();
+                                fill(self.t.substituted, &[&font, chars.trim_end(), &s.font])
+                            }
+                            _ => self.t.edit_text_hint.to_owned(),
+                        };
                         self.refresh();
                         return;
                     }

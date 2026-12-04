@@ -2,8 +2,10 @@
 //! keeps every other byte of the content stream.
 
 use crate::document::Tx;
+use crate::embed::Substitute;
 use crate::font::strip_subset;
-use crate::lexer::{Item, Operand, write_hex, write_num};
+use crate::kurbo::Point;
+use crate::lexer::{Item, Op, Operand, write_hex, write_name, write_num};
 use crate::text::{Content, TextPage};
 use crate::{Document, Error, Result};
 use lopdf::{Dictionary, Object, ObjectId, Stream};
@@ -18,13 +20,26 @@ enum Tok {
     Codes(Vec<u8>),
     /// A space drawn as a gap, in thousandths of an em (a TJ number).
     Gap(f64),
+    /// New text in the substitute font.
+    Sub(Vec<u8>),
+}
+
+/// Characters the document's font has no glyph for, drawn with an installed font.
+#[derive(Debug)]
+pub struct Substitution {
+    /// PostScript name of the installed font.
+    pub font: String,
+    /// The installed font is the document's font itself (same PostScript name).
+    pub exact: bool,
+    pub chars: Vec<char>,
 }
 
 /// Replaces the text drawn by `run` of `page` with `new_text`, in the run's own font.
 ///
 /// Only the changed glyphs are re-encoded; the rest of the operation keeps its bytes and follows
-/// the new text, like typing in a line.
-pub fn replace_text(doc: &mut Document, page: &TextPage, run: usize, new_text: &str) -> Result<()> {
+/// the new text, like typing in a line. Characters the font has no glyph for (embedded fonts
+/// are often subsets) come from an installed font, reported in the result.
+pub fn replace_text(doc: &mut Document, page: &TextPage, run: usize, new_text: &str) -> Result<Option<Substitution>> {
     if page.version != doc.version() {
         return Err(Error::Unsupported("the page changed since its text was read".into()));
     }
@@ -75,7 +90,7 @@ pub fn replace_text(doc: &mut Document, page: &TextPage, run: usize, new_text: &
     let common_end = old.len().min(new.len()) - a;
     let suffix = old.iter().rev().zip(new.iter().rev()).take(common_end).take_while(|((o, _), c)| o == *c).count();
     if a + suffix == old.len() && old.len() == new.len() {
-        return Ok(());
+        return Ok(None);
     }
     let mut b = old.len() - suffix;
     while a > 0 && a < old.len() && old[a - 1].1.is_some() && old[a - 1].1 == old[a].1 {
@@ -108,7 +123,17 @@ pub fn replace_text(doc: &mut Document, page: &TextPage, run: usize, new_text: &
     if keep(i, true) {
         toks.extend(slots[i].iter().map(|&s| Tok::Num(s)));
     }
-    let mut missing = Vec::new();
+    let has = |c: char| r.font.encode(c.encode_utf8(&mut [0; 4])).is_ok();
+    let mut missing: Vec<char> = insert.chars().filter(|&c| c != ' ' && !has(c)).collect();
+    missing.sort_unstable();
+    missing.dedup();
+    let missing_glyphs = || Error::MissingGlyphs { font: strip_subset(&r.font.base_font).to_owned(), chars: missing.clone() };
+    // Switching to another font and back needs the name the run's font was selected with.
+    let mut substitute = match missing.is_empty() {
+        true => None,
+        false if r.font_name.is_empty() => return Err(missing_glyphs()),
+        false => Some(Substitute::find(&r.font, &missing).ok_or_else(missing_glyphs)?),
+    };
     let space = r.font.encode(" ").ok();
     for (k, word) in insert.split(' ').enumerate() {
         if k > 0 {
@@ -117,16 +142,24 @@ pub fn replace_text(doc: &mut Document, page: &TextPage, run: usize, new_text: &
                 None => Tok::Gap(space_gap(&slots, &items, &old, local)),
             });
         }
-        if !word.is_empty() {
-            match r.font.encode(word) {
-                Ok(codes) => toks.push(Tok::Codes(codes)),
-                Err(m) => missing.extend(m),
+        if let Ok(codes) = r.font.encode(word) {
+            if !codes.is_empty() {
+                toks.push(Tok::Codes(codes));
             }
+            continue;
         }
-    }
-    if !missing.is_empty() {
-        missing.dedup();
-        return Err(Error::MissingGlyphs { font: strip_subset(&r.font.base_font).to_owned(), chars: missing });
+        // Alternate runs of characters the font has and characters it lacks.
+        let mut rest = word;
+        while let Some(first) = rest.chars().next() {
+            let own = has(first);
+            let (part, tail) = rest.split_at(rest.find(|c| has(c) != own).unwrap_or(rest.len()));
+            toks.push(match (own, substitute.as_mut()) {
+                (true, _) => Tok::Codes(r.font.encode(part).map_err(|_| missing_glyphs())?),
+                (false, Some(sub)) => Tok::Sub(sub.encode(part).map_err(|_| missing_glyphs())?),
+                (false, None) => return Err(missing_glyphs()),
+            });
+            rest = tail;
+        }
     }
     if keep(j, false) && !(i == j && keep(i, true)) {
         toks.extend(slots[j].iter().map(|&s| Tok::Num(s)));
@@ -148,29 +181,194 @@ pub fn replace_text(doc: &mut Document, page: &TextPage, run: usize, new_text: &
     if op.is("'") || op.is("\"") {
         code.extend_from_slice(b"T* ");
     }
-    let tj_start = op.span.start + code.len();
-    code.push(b'[');
-    write_tokens(&mut code, &toks, &items, &glyphs, data);
-    code.extend_from_slice(b"] TJ");
-    let mut edited = data.clone();
-    edited.splice(op.span.clone(), code);
 
-    let (page_id, which) = (page.page, r.content);
+    let (page_id, which, start) = (page.page, r.content, op.span.start);
     doc.edit(|tx| {
+        let sub_name = match &substitute {
+            Some(sub) => {
+                let font = sub.write(tx)?;
+                tx.add_resource(r.owner, b"Font", "PEGF", font)?
+            }
+            None => Vec::new(),
+        };
+        // Text in the substitute font goes in its own TJ, between a switch to it and back.
+        let mut size = Vec::new();
+        write_num(&mut size, r.size);
+        let tf = |code: &mut Vec<u8>, name: &[u8]| {
+            write_name(code, name);
+            code.push(b' ');
+            code.extend_from_slice(&size);
+            code.extend_from_slice(b" Tf ");
+        };
+        let tj = |code: &mut Vec<u8>, toks: &[Tok]| {
+            code.push(b'[');
+            write_tokens(code, toks, &items, &glyphs, data);
+            code.extend_from_slice(b"] TJ");
+        };
+        let mut from = 0;
+        for (t, tok) in toks.iter().enumerate() {
+            if let Tok::Sub(codes) = tok {
+                if t > from {
+                    tj(&mut code, &toks[from..t]);
+                    code.push(b' ');
+                }
+                tf(&mut code, &sub_name);
+                code.push(b'[');
+                write_hex(&mut code, codes);
+                code.extend_from_slice(b"] TJ ");
+                tf(&mut code, &r.font_name);
+                from = t + 1;
+            }
+        }
+        if from < toks.len() || from == 0 {
+            tj(&mut code, &toks[from..]);
+        }
+        let end = start + code.len();
+        let mut edited = data.clone();
+        edited.splice(op.span.clone(), code);
         write_content(tx, page_id, which, edited)?;
-        // Read the result back: the run must now show exactly the new text.
+
+        // Read the result back: the new operations must show exactly the new text.
         let check = TextPage::extract_page(tx.pdf(), page_id)?;
-        let shown: String = check
-            .runs
-            .iter()
-            .position(|x| x.content == which && check.contents[&which].ops[x.op].span.start == tj_start)
-            .map(|k| check.run_text(k).into_iter().map(|(c, _)| c).collect())
-            .unwrap_or_default();
+        let Some(after) = check.contents.get(&which) else {
+            return Err(Error::Unsupported("the edited content disappeared".into()));
+        };
+        let new_ops = after.ops.iter().filter(|o| (start..end).contains(&o.span.start)).count();
+        let new_runs: Vec<usize> = (0..check.runs.len())
+            .filter(|&k| check.runs[k].content == which && after.ops.get(check.runs[k].op).is_some_and(|o| (start..end).contains(&o.span.start)))
+            .collect();
+        let shown: String = new_runs.iter().flat_map(|&k| check.run_text(k)).map(|(c, _)| c).collect();
         if normalize(&shown) != normalize(new_text) {
             return Err(Error::Unsupported(format!("the edit could not be verified: the page would show {shown:?}")));
         }
-        Ok(())
+
+        // Where the text now ends, along the line.
+        let old_end = page.glyphs[r.glyphs.end - 1].quad[1];
+        let new_end = new_runs
+            .iter()
+            .rev()
+            .find_map(|&k| check.runs[k].glyphs.clone().last())
+            .map_or(page.glyphs[r.glyphs.start].quad[0], |g| check.glyphs[g].quad[1]);
+        let em = r.em();
+        let shift = (new_end - old_end).dot(em / em.hypot());
+        if let Some(data) = shift_following(page, run, &check, &after.data, new_ops, shift) {
+            write_content(tx, page_id, which, data)?;
+        }
+        Ok(substitute.as_ref().map(|sub| Substitution {
+            font: sub.name.clone(),
+            exact: sub.name == strip_subset(&r.font.base_font),
+            chars: missing.clone(),
+        }))
     })
+}
+
+/// Moves by `shift` (page space units, along the line) the text that closely follows the edited
+/// run on its line but is placed on its own: LibreOffice starts a text block at each change of
+/// formatting, Word often at each word. A gap wider than an em ends the flow, so that the next
+/// column of a table stays put. `check` is the page after the edit, `data` its content and
+/// `new_ops` the number of operations the edited one became. Returns the new content.
+fn shift_following(page: &TextPage, run: usize, check: &TextPage, data: &[u8], new_ops: usize, shift: f64) -> Option<Vec<u8>> {
+    let r = &page.runs[run];
+    let em = r.em();
+    let len = em.hypot();
+    if len < 1e-6 || shift.abs() < 0.01 * len {
+        return None;
+    }
+    let dir = em / len;
+    let origin = page.glyphs[r.glyphs.start].quad[0];
+    let along = |p: Point| (p - origin).dot(dir);
+    let old_ops = &page.contents.get(&r.content)?.ops;
+
+    // Runs of the same content on this line, by position.
+    let mut line: Vec<(f64, f64, usize)> = page
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(k, x)| *k != run && x.content == r.content && !x.glyphs.is_empty())
+        .filter_map(|(k, x)| {
+            let (s, e) = (page.glyphs[x.glyphs.start].quad[0], page.glyphs[x.glyphs.end - 1].quad[1]);
+            ((s - origin).cross(dir).abs() < 0.5 * len).then(|| (along(s), along(e), k))
+        })
+        .collect();
+    line.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end = along(page.glyphs[r.glyphs.end - 1].quad[1]);
+    let mut flow = vec![r.op];
+    let mut placed = Vec::new();
+    for (s, e, k) in line {
+        if s < end - 0.3 * len {
+            continue;
+        }
+        if s > end + len {
+            break;
+        }
+        let x = &page.runs[k];
+        // Text drawn where the previous operation of the flow ended moves with it.
+        if !chained(old_ops, x.op, &flow) {
+            placed.push(k);
+        }
+        flow.push(x.op);
+        end = end.max(e);
+    }
+
+    let ops = &check.contents.get(&r.content)?.ops;
+    let mut splices = Vec::new();
+    for k in placed {
+        let index = match page.runs[k].op {
+            i if i > r.op => i + new_ops - 1,
+            i => i,
+        };
+        let (Some(op), Some(now)) = (ops.get(index), check.runs.iter().find(|c| c.content == r.content && c.op == index)) else {
+            continue;
+        };
+        // A leading TJ number moves the pen by -n/1000 of the font size, in text space.
+        let inverse = now.start.inverse();
+        let v = dir * shift;
+        let tx = (inverse * Point::new(v.x, v.y) - inverse * Point::ORIGIN).x;
+        let scale = now.size * now.h_scale;
+        if scale.abs() < 1e-9 {
+            continue;
+        }
+        let mut n = Vec::new();
+        write_num(&mut n, -tx * 1000.0 / scale);
+        n.push(b' ');
+        match (op.operator.as_slice(), op.operands.first()) {
+            (b"TJ", Some(array)) => splices.push((array.span.start + 1..array.span.start + 1, n)),
+            (b"Tj", Some(string)) => {
+                let mut code = vec![b'['];
+                code.extend(n);
+                code.extend_from_slice(&data[string.span.clone()]);
+                code.extend_from_slice(b"] TJ");
+                splices.push((op.span.clone(), code));
+            }
+            // ' and " move to the next line first: left as they are.
+            _ => {}
+        }
+    }
+    if splices.is_empty() {
+        return None;
+    }
+    splices.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut out = data.to_vec();
+    for (range, code) in splices {
+        out.splice(range, code);
+    }
+    Some(out)
+}
+
+/// Whether operation `op` starts where an operation of `flow` left the pen: no positioning
+/// operator comes between them.
+fn chained(ops: &[Op], op: usize, flow: &[usize]) -> bool {
+    if ops[op].is("'") || ops[op].is("\"") {
+        return false;
+    }
+    for k in (0..op).rev() {
+        match ops[k].operator.as_slice() {
+            b"Tj" | b"TJ" | b"'" | b"\"" => return flow.contains(&k),
+            b"BT" | b"Td" | b"TD" | b"Tm" | b"T*" => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn next_glyph(text: &[(char, Option<usize>)], from: usize) -> Option<usize> {
@@ -227,6 +425,7 @@ fn write_tokens(out: &mut Vec<u8>, toks: &[Tok], items: &[&Item], glyphs: &[(usi
             }
             Tok::Num(s) => pieces.push(Piece::Number(data[items[*s].span.clone()].to_vec())),
             Tok::Codes(codes) => hex(&mut pieces, codes),
+            Tok::Sub(_) => unreachable!("text in the substitute font is written by the caller"),
             Tok::Gap(v) => {
                 let mut n = Vec::new();
                 write_num(&mut n, *v);
@@ -273,19 +472,17 @@ fn write_content(tx: &mut Tx<'_>, page: ObjectId, content: Content, data: Vec<u8
     Ok(())
 }
 
-/// Text as compared after an edit: typographic quotes, no-break spaces and runs of spaces are
-/// not told apart (fonts may only have one form, and spaces may be gaps).
+/// Text as compared after an edit: typographic quotes are not told apart (fonts may only have
+/// one form), and spaces are left out (they may be gaps, which split text between operations).
 fn normalize(s: &str) -> String {
-    let s: String = s
-        .chars()
+    s.chars()
+        .filter(|c| !c.is_whitespace())
         .map(|c| match c {
             '’' => '\'',
             '“' | '”' => '"',
-            c if c.is_whitespace() => ' ',
             c => c,
         })
-        .collect();
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+        .collect()
 }
 
 #[cfg(test)]
@@ -337,9 +534,67 @@ mod tests {
         let page = TextPage::extract(&doc, 0).unwrap();
         let run = (0..page.runs.len()).find(|&r| page.run_text(r).iter().any(|(c, _)| *c == 'D')).unwrap();
         let text: String = page.run_text(run).into_iter().map(|(c, _)| c).collect();
-        let err = replace_text(&mut doc, &page, run, &text.replace("Dupont", "Duzont")).unwrap_err();
-        assert!(matches!(err, Error::MissingGlyphs { ref chars, .. } if chars == &['z']), "{err}");
+        // An unassigned code point: no font has it.
+        let err = replace_text(&mut doc, &page, run, &text.replace("Dupont", "Du\u{378}ont")).unwrap_err();
+        assert!(matches!(err, Error::MissingGlyphs { ref chars, .. } if chars == &['\u{378}']), "{err}");
         assert!(!doc.is_modified());
+    }
+
+    #[test]
+    fn missing_glyphs_come_from_installed_fonts() {
+        if crate::embed::system_fonts().is_empty() {
+            eprintln!("skipped: no installed fonts");
+            return;
+        }
+        // 'z' and 'e' are not in these subsets: a CFF (LM Roman) and a TrueType (Liberation) font.
+        for (file, old, new, missing) in [
+            ("latex_type1.pdf", "Jean Dupont", "Jean Duzont", 'z'),
+            ("libreoffice.pdf", "Dupont & Fils", "Dupente & Fils", 'e'),
+        ] {
+            let mut doc = Document::open(fixture(file), None).unwrap();
+            let page = TextPage::extract(&doc, 0).unwrap();
+            let run = (0..page.runs.len()).find(|&r| page.run_text(r).iter().map(|(c, _)| c).collect::<String>().contains(old)).unwrap();
+            let text: String = page.run_text(run).into_iter().map(|(c, _)| c).collect();
+            let sub = replace_text(&mut doc, &page, run, &text.replace(old, new)).unwrap().expect("a substitute font");
+            assert_eq!(sub.chars, [missing]);
+            eprintln!("{file}: {missing} from {} (exact: {})", sub.font, sub.exact);
+            // The substituted characters are separate operations.
+            let shown = page_text(&doc).replace('|', "");
+            assert!(shown.contains(new), "{file}: {shown}");
+            let bytes = doc.save().unwrap();
+            let pages = crate::render::Pages::new(std::sync::Arc::new(bytes), None).unwrap();
+            pages.renderer().render(0, 0.5);
+            // Undo removes the font with the text.
+            assert!(doc.undo());
+            assert!(page_text(&doc).contains(old));
+        }
+    }
+
+    #[test]
+    fn following_text_on_the_line_moves_with_the_new_end() {
+        let text = |page: &TextPage, r: usize| page.run_text(r).into_iter().map(|(c, _)| c).collect::<String>();
+        let find = |page: &TextPage, s: &str| (0..page.runs.len()).find(|&r| text(page, r).contains(s)).unwrap();
+        // The gap before ", à l'attention" (its own text block) and where the next line starts.
+        let layout = |page: &TextPage| {
+            let next = &page.glyphs[page.runs[find(page, "attention")].glyphs.start];
+            let y = next.quad[0].y;
+            let before = page.glyphs.iter().filter(|g| (g.quad[0].y - y).abs() < 1.0 && g.quad[0].x < next.quad[0].x - 0.1);
+            let end = before.map(|g| g.quad[1].x).fold(f64::MIN, f64::max);
+            (next.quad[0].x - end, page.glyphs[page.runs[find(page, "Total")].glyphs.start].quad[0])
+        };
+        let doc = Document::open(fixture("libreoffice.pdf"), None).unwrap();
+        let (gap, total) = layout(&TextPage::extract(&doc, 0).unwrap());
+        // Longer (with characters from an installed font when there is one), then shorter.
+        let longer = if crate::embed::system_fonts().is_empty() { "Dupont & Fils et Cie" } else { "Duquesne & Filles" };
+        for new in [longer, "D&F"] {
+            let mut doc = Document::open(fixture("libreoffice.pdf"), None).unwrap();
+            let page = TextPage::extract(&doc, 0).unwrap();
+            let run = find(&page, "Dupont & Fils");
+            replace_text(&mut doc, &page, run, &text(&page, run).replace("Dupont & Fils", new)).unwrap();
+            let (gap_after, total_after) = layout(&TextPage::extract(&doc, 0).unwrap());
+            assert!((gap_after - gap).abs() < 0.5, "{new}: gap {gap} became {gap_after}");
+            assert!((total_after - total).hypot() < 0.01, "{new}: the next line moved");
+        }
     }
 
     #[test]

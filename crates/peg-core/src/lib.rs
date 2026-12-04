@@ -2,6 +2,7 @@
 
 pub mod document;
 pub mod edit;
+mod embed;
 pub mod font;
 pub mod lexer;
 pub mod render;
