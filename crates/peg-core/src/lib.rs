@@ -1,6 +1,7 @@
 //! PDF editing engine of PEG (PDF Editor by Gélules).
 
 pub mod document;
+pub mod edit;
 pub mod font;
 pub mod lexer;
 pub mod render;
@@ -16,6 +17,8 @@ pub enum Error {
     PasswordRequired,
     Pdf(lopdf::Error),
     Io(std::io::Error),
+    /// The font has no glyph for these characters.
+    MissingGlyphs { font: String, chars: Vec<char> },
     /// Something valid that the editor cannot handle; the message is shown to the user.
     Unsupported(String),
 }
@@ -28,6 +31,7 @@ impl std::fmt::Display for Error {
             Error::PasswordRequired => write!(f, "password required"),
             Error::Pdf(e) => write!(f, "{e}"),
             Error::Io(e) => write!(f, "{e}"),
+            Error::MissingGlyphs { font, chars } => write!(f, "{font} has no glyph for {}", chars.iter().collect::<String>()),
             Error::Unsupported(m) => write!(f, "{m}"),
         }
     }

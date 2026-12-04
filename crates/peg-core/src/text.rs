@@ -66,6 +66,8 @@ impl Run {
 
 pub struct TextPage {
     pub page: ObjectId,
+    /// [`Document::version`] it was read from: edits refuse a stale page.
+    pub version: u64,
     pub glyphs: Vec<Glyph>,
     pub runs: Vec<Run>,
     pub contents: HashMap<Content, ContentData>,
@@ -73,15 +75,19 @@ pub struct TextPage {
 
 impl TextPage {
     pub fn extract(doc: &Document, index: usize) -> Result<TextPage> {
-        let pdf = doc.pdf();
-        let page = doc.page_id(index)?;
+        let mut page = Self::extract_page(doc.pdf(), doc.page_id(index)?)?;
+        page.version = doc.version();
+        Ok(page)
+    }
+
+    pub(crate) fn extract_page(pdf: &lopdf::Document, page: ObjectId) -> Result<TextPage> {
         let data = page_content(pdf, page)?;
         let resources = inherited(pdf, page, b"Resources").and_then(|o| font::deref(pdf, o).as_dict().ok());
         let mut interp = Interp {
             pdf,
             fonts: HashMap::new(),
             forms: Vec::new(),
-            out: TextPage { page, glyphs: Vec::new(), runs: Vec::new(), contents: HashMap::new() },
+            out: TextPage { page, version: 0, glyphs: Vec::new(), runs: Vec::new(), contents: HashMap::new() },
         };
         interp.content(Content::Page, data, resources, page, State::default());
         Ok(interp.out)
