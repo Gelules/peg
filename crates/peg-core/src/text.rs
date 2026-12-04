@@ -71,6 +71,10 @@ pub struct TextPage {
     pub glyphs: Vec<Glyph>,
     pub runs: Vec<Run>,
     pub contents: HashMap<Content, ContentData>,
+    /// Content appended to the page starts from the initial graphics state: the page content
+    /// ends outside any `q` and changes no transformation, clipping or extended graphics state
+    /// outside one (colours, line and text state are set by whatever is appended).
+    pub clean_end: bool,
 }
 
 impl TextPage {
@@ -87,7 +91,7 @@ impl TextPage {
             pdf,
             fonts: HashMap::new(),
             forms: Vec::new(),
-            out: TextPage { page, version: 0, glyphs: Vec::new(), runs: Vec::new(), contents: HashMap::new() },
+            out: TextPage { page, version: 0, glyphs: Vec::new(), runs: Vec::new(), contents: HashMap::new(), clean_end: false },
         };
         interp.content(Content::Page, data, resources, page, State::default());
         Ok(interp.out)
@@ -192,8 +196,10 @@ impl<'a> Interp<'a> {
         let parsed = lexer::parse(&data);
         let mut saved = Vec::new();
         let (mut tm, mut tlm) = (Affine::IDENTITY, Affine::IDENTITY);
+        let mut changed = false;
         for (i, op) in parsed.ops.iter().enumerate() {
             let n = |k: usize| op.num(k);
+            changed |= saved.is_empty() && matches!(op.operator.as_slice(), b"cm" | b"W" | b"W*" | b"gs");
             match op.operator.as_slice() {
                 b"q" => saved.push(gs.clone()),
                 b"Q" => gs = saved.pop().unwrap_or(gs),
@@ -247,6 +253,9 @@ impl<'a> Interp<'a> {
                 }
                 _ => {}
             }
+        }
+        if content == Content::Page {
+            self.out.clean_end = saved.is_empty() && !changed && parsed.errors == 0;
         }
         self.out.contents.insert(content, ContentData { data, ops: parsed.ops, errors: parsed.errors });
     }

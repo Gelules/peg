@@ -250,11 +250,6 @@ impl Tx<'_> {
         id
     }
 
-    pub fn set(&mut self, id: ObjectId, obj: impl Into<Object>) {
-        self.touch(id);
-        self.pdf.objects.insert(id, obj.into());
-    }
-
     fn touch(&mut self, id: ObjectId) {
         if !self.before.contains_key(&id) {
             self.before.insert(id, self.pdf.objects.get(&id).cloned());

@@ -109,8 +109,19 @@ fn candidates(db: &fontdb::Database, base_font: &str, flags: u32) -> Vec<fontdb:
 impl Substitute {
     /// The best installed font with glyphs for all of `chars`, standing in for `font`.
     pub fn find(font: &Font, chars: &[char]) -> Option<Substitute> {
+        Self::first(candidates(system_fonts(), &font.base_font, font.flags), chars)
+    }
+
+    /// A common sans-serif installed font with glyphs for all of `chars`.
+    pub fn sans(chars: &[char]) -> Option<Substitute> {
         let db = system_fonts();
-        candidates(db, &font.base_font, font.flags).into_iter().find_map(|id| {
+        let ids = SANS.iter().filter_map(|name| db.query(&fontdb::Query { families: &[fontdb::Family::Name(name)], ..Default::default() }));
+        Self::first(ids.collect(), chars)
+    }
+
+    fn first(ids: Vec<fontdb::ID>, chars: &[char]) -> Option<Substitute> {
+        let db = system_fonts();
+        ids.into_iter().find_map(|id| {
             let s = db.with_face_data(id, |data, index| Substitute::new(data.to_vec(), index))??;
             (s.embeddable() && chars.iter().all(|&c| s.glyph(c).is_some())).then_some(s)
         })

@@ -1,5 +1,6 @@
 //! PDF editing engine of PEG (PDF Editor by Gélules).
 
+pub mod add;
 pub mod document;
 pub mod edit;
 mod embed;

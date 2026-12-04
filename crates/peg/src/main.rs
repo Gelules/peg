@@ -6,6 +6,8 @@ mod worker;
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use i18n::{Texts, fill};
 use peg_core::kurbo::{Affine, Point};
+use peg_core::add::{self, Picture};
+use peg_core::font::strip_subset;
 use peg_core::render::Pages;
 use peg_core::text::TextPage;
 use peg_core::{Document, Error, edit};
@@ -22,6 +24,9 @@ const HIGHLIGHT: Color32 = Color32::from_rgb(0, 120, 255);
 enum Tool {
     Browse,
     EditText,
+    AddText,
+    Draw,
+    Image,
 }
 
 struct Open {
@@ -38,17 +43,26 @@ struct PageTexture {
     texture: egui::TextureHandle,
 }
 
-/// Text being typed over a run of the page.
+/// Text being typed on a page.
 struct Editing {
     page: usize,
-    run: usize,
+    target: Target,
     text: String,
     focused: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    /// Replaces the text of a run.
+    Run(usize),
+    /// New text whose box starts at this point (user space, top left).
+    New(Point),
 }
 
 enum Ask {
     Open,
     SaveAs,
+    Image,
 }
 
 /// What to do once the user agrees to drop unsaved changes.
@@ -107,6 +121,15 @@ struct Peg {
     scroll: Vec2,
     view_rect: Rect,
     scroll_to: Option<Vec2>,
+    /// Colour, size and width for added text and ink.
+    color: [u8; 3],
+    text_size: f32,
+    ink_width: f32,
+    /// The stroke being drawn, in user space of a page.
+    stroke: Option<(usize, Vec<Point>)>,
+    /// The image to place, with its preview, and where a placing drag started.
+    picture: Option<(Picture, egui::TextureHandle)>,
+    placing: Option<(usize, Pos2)>,
 }
 
 /// Where the pages sit in the scrolled content (origin at its top left) for a zoom level.
@@ -131,6 +154,15 @@ fn layout(pages: &Pages, zoom: f32, view_width: f32) -> Layout {
         })
         .collect();
     Layout { scale, pages: rects, size: vec2(x0 + width, y) }
+}
+
+/// Characters separated by spaces, for messages.
+fn spaced(chars: &[char]) -> String {
+    chars.iter().map(char::to_string).collect::<Vec<_>>().join(" ")
+}
+
+fn rgb(c: [u8; 3]) -> add::Color {
+    c.map(|v| f32::from(v) / 255.0)
 }
 
 fn file_name(path: &Path) -> String {
@@ -163,6 +195,12 @@ impl Peg {
             scroll: Vec2::ZERO,
             view_rect: Rect::ZERO,
             scroll_to: None,
+            color: [0, 0, 0],
+            text_size: 12.0,
+            ink_width: 1.5,
+            stroke: None,
+            picture: None,
+            placing: None,
         };
         if let Some(path) = file {
             peg.open(path);
@@ -208,6 +246,8 @@ impl Peg {
                 self.textures.clear();
                 self.texts.clear();
                 self.editing = None;
+                self.stroke = None;
+                self.placing = None;
                 self.fit = true;
                 self.page = 0;
                 self.scroll_to = Some(Vec2::ZERO);
@@ -266,7 +306,11 @@ impl Peg {
     }
 
     fn ask(&mut self, frame: &eframe::Frame, ctx: &egui::Context, ask: Ask) {
-        let mut dialog = rfd::FileDialog::new().add_filter(self.t.pdf_files, &["pdf", "PDF"]).set_parent(frame);
+        let mut dialog = rfd::FileDialog::new().set_parent(frame);
+        dialog = match ask {
+            Ask::Image => dialog.add_filter(self.t.images, &["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"]),
+            _ => dialog.add_filter(self.t.pdf_files, &["pdf", "PDF"]),
+        };
         if let Some(open) = &self.doc {
             if let Some(dir) = open.path.parent() {
                 dialog = dialog.set_directory(dir);
@@ -362,17 +406,60 @@ impl Peg {
                 self.fit = true;
             }
             ui.separator();
-            for (tool, label) in [(Tool::Browse, t.browse), (Tool::EditText, t.edit_text)] {
+            let tools = [
+                (Tool::Browse, t.browse),
+                (Tool::EditText, t.edit_text),
+                (Tool::AddText, t.add_text),
+                (Tool::Draw, t.draw),
+                (Tool::Image, t.image),
+            ];
+            for (tool, label) in tools {
                 if ui.selectable_label(self.tool == tool, label).clicked() {
+                    // Choosing Image again picks another image.
+                    if tool == Tool::Image && (self.tool == Tool::Image || self.picture.is_none()) {
+                        self.ask(frame, &ctx, Ask::Image);
+                    }
                     self.tool = tool;
                     self.editing = None;
+                    self.stroke = None;
+                    self.placing = None;
                     self.status = match tool {
                         Tool::Browse => String::new(),
                         Tool::EditText => t.edit_text_hint.to_owned(),
+                        Tool::AddText => t.add_text_hint.to_owned(),
+                        Tool::Draw => t.draw_hint.to_owned(),
+                        Tool::Image => t.image_hint.to_owned(),
                     };
                 }
             }
+            if matches!(self.tool, Tool::AddText | Tool::Draw) {
+                ui.separator();
+                ui.label(t.color);
+                ui.color_edit_button_srgb(&mut self.color);
+                if self.tool == Tool::AddText {
+                    ui.label(t.size);
+                    ui.add(egui::DragValue::new(&mut self.text_size).range(4.0..=144.0).speed(0.25).suffix(" pt"));
+                } else {
+                    ui.label(t.width);
+                    ui.add(egui::DragValue::new(&mut self.ink_width).range(0.25..=20.0).speed(0.05).suffix(" pt"));
+                }
+            }
         });
+    }
+
+    /// Shows the result of an edit: the new page, or why it failed.
+    fn after(&mut self, result: peg_core::Result<()>) {
+        match result {
+            Ok(()) => self.refresh(),
+            Err(e) => self.status = self.error_text(e),
+        }
+    }
+
+    fn error_text(&self, err: Error) -> String {
+        match err {
+            Error::MissingGlyphs { font, chars } => fill(self.t.missing_glyphs, &[&font, &spaced(&chars)]),
+            err => fill(self.t.cannot_edit, &[&err.to_string()]),
+        }
     }
 
     fn view(&mut self, ui: &mut egui::Ui) {
@@ -405,12 +492,17 @@ impl Peg {
 
         enum Action {
             None,
-            StartEdit(usize, usize),
+            Type(usize, Target),
             Commit,
             Cancel,
+            Ink(usize, Vec<Point>),
+            Image(usize, Affine),
         }
         let mut action = Action::None;
         let (textures, texts, worker, editing, tool) = (&mut self.textures, &mut self.texts, &mut self.worker, &mut self.editing, self.tool);
+        let (stroke, placing, picture) = (&mut self.stroke, &mut self.placing, &self.picture);
+        let color = Color32::from_rgb(self.color[0], self.color[1], self.color[2]);
+        let (text_size, ink_width) = (self.text_size, self.ink_width);
         let mut current = self.page;
         let mut area = egui::ScrollArea::both().auto_shrink(false);
         if let Some(offset) = offset {
@@ -444,41 +536,133 @@ impl Peg {
                 }
             }
 
-            if tool == Tool::EditText
-                && editing.is_none()
-                && let Some(pos) = response.hover_pos()
-                && let Some(&i) = visible.iter().find(|&&i| view(i).rect.contains(pos))
-                && let Some(page) = texts.entry(i).or_insert_with(|| TextPage::extract(&open.doc, i).ok())
-                && let Some(run) = page.run_at(view(i).pdf(pos))
-            {
-                let quad = page.run_quad(run).map(|p| view(i).screen(p)).to_vec();
-                painter.add(egui::Shape::convex_polygon(quad, HIGHLIGHT.gamma_multiply(0.15), Stroke::new(1.0, HIGHLIGHT)));
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-                if response.clicked() {
-                    action = Action::StartEdit(i, run);
+            let page_at = |pos: Pos2| visible.iter().copied().find(|&i| view(i).rect.contains(pos));
+            let hover = response.hover_pos().and_then(|pos| Some((page_at(pos)?, pos)));
+            let press = ui.input(|i| i.pointer.press_origin());
+            match tool {
+                Tool::EditText if editing.is_none() => {
+                    if let Some((i, pos)) = hover
+                        && let Some(page) = texts.entry(i).or_insert_with(|| TextPage::extract(&open.doc, i).ok())
+                        && let Some(run) = page.run_at(view(i).pdf(pos))
+                    {
+                        let quad = page.run_quad(run).map(|p| view(i).screen(p)).to_vec();
+                        painter.add(egui::Shape::convex_polygon(quad, HIGHLIGHT.gamma_multiply(0.15), Stroke::new(1.0, HIGHLIGHT)));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                        if response.clicked() {
+                            action = Action::Type(i, Target::Run(run));
+                        }
+                    }
                 }
+                Tool::AddText if editing.is_none() => {
+                    if let Some((i, pos)) = hover {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                        if response.clicked() {
+                            action = Action::Type(i, Target::New(view(i).pdf(pos)));
+                        }
+                    }
+                }
+                Tool::Draw => {
+                    if hover.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    if response.drag_started()
+                        && let Some(p) = press
+                        && let Some(i) = page_at(p)
+                    {
+                        *stroke = Some((i, vec![view(i).pdf(p)]));
+                    }
+                    if let Some((i, points)) = stroke.as_mut()
+                        && let Some(pos) = response.interact_pointer_pos()
+                    {
+                        let p = view(*i).pdf(pos);
+                        if points.last().is_none_or(|last| (p - *last).hypot() as f32 * scale > 1.0) {
+                            points.push(p);
+                        }
+                    }
+                    if response.drag_stopped()
+                        && let Some((i, points)) = stroke.take()
+                    {
+                        action = Action::Ink(i, points);
+                    } else if response.clicked()
+                        && let Some((i, pos)) = hover
+                    {
+                        action = Action::Ink(i, vec![view(i).pdf(pos)]);
+                    }
+                    if let Some((i, points)) = stroke.as_ref() {
+                        let v = view(*i);
+                        let line = points.iter().map(|p| v.screen(*p)).collect();
+                        painter.add(egui::Shape::line(line, Stroke::new(ink_width * scale, color)));
+                    }
+                }
+                Tool::Image => {
+                    if let Some((picture, texture)) = picture {
+                        let size = vec2(picture.width as f32, picture.height as f32);
+                        // The image fits the dragged rectangle at its own proportions; a click
+                        // places it 150 pt wide.
+                        let fit = |a: Pos2, b: Pos2| {
+                            let d = b - a;
+                            let k = (d.x.abs() / size.x).min(d.y.abs() / size.y);
+                            Rect::from_two_pos(a, a + vec2(d.x.signum(), d.y.signum()) * size * k)
+                        };
+                        if response.drag_started()
+                            && let Some(p) = press
+                            && let Some(i) = page_at(p)
+                        {
+                            *placing = Some((i, p));
+                        }
+                        let shown = match (*placing, response.interact_pointer_pos()) {
+                            (Some((i, a)), Some(pos)) => Some((i, fit(a, pos))),
+                            (Some(_), None) => None,
+                            (None, _) => hover.map(|(i, pos)| (i, Rect::from_min_size(pos, size * (150.0 * scale / size.x)))),
+                        };
+                        if let Some((i, rect)) = shown {
+                            let tint = if placing.is_some() { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.6) };
+                            painter.image(texture.id(), rect, full, tint);
+                            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, HIGHLIGHT), egui::StrokeKind::Outside);
+                            let done = if placing.is_some() { response.drag_stopped() } else { response.clicked() };
+                            if done && rect.width() >= 2.0 && rect.height() >= 2.0 {
+                                let v = view(i);
+                                let (bl, br, tl) = (v.pdf(rect.left_bottom()), v.pdf(rect.right_bottom()), v.pdf(rect.left_top()));
+                                action = Action::Image(i, Affine::new([br.x - bl.x, br.y - bl.y, tl.x - bl.x, tl.y - bl.y, bl.x, bl.y]));
+                            }
+                        }
+                        if response.drag_stopped() {
+                            *placing = None;
+                        }
+                    }
+                }
+                _ => {}
             }
 
-            if let Some(e) = editing
-                && let Some(Some(page)) = texts.get(&e.page)
-            {
+            if let Some(e) = editing {
                 let v = view(e.page);
-                let r = &page.runs[e.run];
-                let quad = page.run_quad(e.run).map(|p| v.screen(p));
-                let size = (v.screen(r.start * Point::ORIGIN + r.em()) - v.screen(r.start * Point::ORIGIN)).length().max(8.0);
-                let bounds = Rect::from_points(&quad);
-                let rect = Rect::from_min_size(bounds.left_top() - vec2(4.0, size * 0.2), vec2(bounds.width() + size * 4.0, size * 1.5));
-                let output = egui::TextEdit::singleline(&mut e.text)
-                    .font(egui::FontId::proportional(size))
-                    .background_color(Color32::WHITE)
-                    .text_color(Color32::BLACK)
-                    .desired_width(rect.width())
-                    .show(&mut ui.new_child(egui::UiBuilder::new().max_rect(rect)));
-                if !e.focused {
-                    output.response.request_focus();
-                    e.focused = true;
-                } else if output.response.lost_focus() {
-                    action = if ui.input(|i| i.key_pressed(Key::Escape)) { Action::Cancel } else { Action::Commit };
+                let place = match e.target {
+                    Target::Run(run) => texts.get(&e.page).and_then(Option::as_ref).map(|page| {
+                        let r = &page.runs[run];
+                        let size = (v.screen(r.start * Point::ORIGIN + r.em()) - v.screen(r.start * Point::ORIGIN)).length().max(8.0);
+                        let bounds = Rect::from_points(&page.run_quad(run).map(|p| v.screen(p)));
+                        let rect = Rect::from_min_size(bounds.left_top() - vec2(4.0, size * 0.2), vec2(bounds.width() + size * 4.0, size * 1.5));
+                        (rect, size, Color32::BLACK)
+                    }),
+                    Target::New(p) => {
+                        let size = (text_size * scale).max(8.0);
+                        let width = (e.text.chars().count() as f32 + 8.0) * size * 0.6;
+                        Some((Rect::from_min_size(v.screen(p) - vec2(4.0, 2.0), vec2(width, size * 1.5)), size, color))
+                    }
+                };
+                if let Some((rect, size, color)) = place {
+                    let output = egui::TextEdit::singleline(&mut e.text)
+                        .font(egui::FontId::proportional(size))
+                        .background_color(Color32::WHITE)
+                        .text_color(color)
+                        .desired_width(rect.width())
+                        .show(&mut ui.new_child(egui::UiBuilder::new().max_rect(rect)));
+                    if !e.focused {
+                        output.response.request_focus();
+                        e.focused = true;
+                    } else if output.response.lost_focus() {
+                        action = if ui.input(|i| i.key_pressed(Key::Escape)) { Action::Cancel } else { Action::Commit };
+                    }
                 }
             }
         });
@@ -486,39 +670,67 @@ impl Peg {
         self.view_rect = output.inner_rect;
         self.page = current;
 
+        let t = self.t;
         match action {
             Action::None => {}
-            Action::StartEdit(page, run) => {
-                if let Some(Some(text)) = self.texts.get(&page) {
-                    let text = text.run_text(run).into_iter().map(|(c, _)| c).collect();
-                    self.editing = Some(Editing { page, run, text, focused: false });
-                }
+            Action::Type(page, target) => {
+                let text = match (target, self.texts.get(&page)) {
+                    (Target::Run(run), Some(Some(text))) => text.run_text(run).into_iter().map(|(c, _)| c).collect(),
+                    _ => String::new(),
+                };
+                self.editing = Some(Editing { page, target, text, focused: false });
             }
             Action::Cancel => self.editing = None,
             Action::Commit => {
                 let Some(e) = self.editing.take() else { return };
-                let (Some(open), Some(Some(page))) = (&mut self.doc, self.texts.get(&e.page)) else { return };
-                match edit::replace_text(&mut open.doc, page, e.run, &e.text) {
-                    Ok(substitution) => {
-                        self.status = match substitution {
+                let Some(open) = &mut self.doc else { return };
+                let result = match e.target {
+                    Target::Run(run) => {
+                        let Some(Some(page)) = self.texts.get(&e.page) else { return };
+                        edit::replace_text(&mut open.doc, page, run, &e.text).map(|substitution| match substitution {
                             Some(s) if !s.exact => {
-                                let font = peg_core::font::strip_subset(&page.runs[e.run].font.base_font).to_owned();
-                                let chars: String = s.chars.iter().flat_map(|c| [*c, ' ']).collect();
-                                fill(self.t.substituted, &[&font, chars.trim_end(), &s.font])
+                                let font = strip_subset(&page.runs[run].font.base_font);
+                                fill(t.substituted, &[font, &spaced(&s.chars), &s.font])
                             }
-                            _ => self.t.edit_text_hint.to_owned(),
-                        };
+                            _ => t.edit_text_hint.to_owned(),
+                        })
+                    }
+                    Target::New(_) if e.text.trim().is_empty() => return,
+                    Target::New(p) => {
+                        // Upright on screen whatever the page rotation; the click is the top left.
+                        let to_page = open.pages.to_display(e.page).inverse();
+                        let along = |x: f64, y: f64| (to_page * Point::new(x, y) - to_page * Point::ORIGIN).normalize();
+                        let (right, down) = (along(1.0, 0.0), along(0.0, 1.0));
+                        let size = f64::from(self.text_size);
+                        let origin = p + down * (0.8 * size);
+                        let matrix = Affine::new([right.x, right.y, -down.x, -down.y, origin.x, origin.y]);
+                        add::add_text(&mut open.doc, e.page, matrix, &e.text, size, rgb(self.color)).map(|()| t.add_text_hint.to_owned())
+                    }
+                };
+                match result {
+                    Ok(status) => {
+                        self.status = status;
                         self.refresh();
-                        return;
                     }
-                    Err(Error::MissingGlyphs { font, chars }) => {
-                        let chars: String = chars.iter().flat_map(|c| [*c, ' ']).collect();
-                        self.status = fill(self.t.missing_glyphs, &[&font, chars.trim_end()]);
+                    Err(err) => {
+                        self.status = match (e.target, err) {
+                            (Target::New(_), Error::MissingGlyphs { chars, .. }) => fill(t.no_glyph_added, &[&spaced(&chars)]),
+                            (_, err) => self.error_text(err),
+                        };
+                        // Keep the typed text so that it can be fixed; Escape gives up.
+                        self.editing = Some(Editing { focused: false, ..e });
                     }
-                    Err(err) => self.status = fill(self.t.cannot_edit, &[&err.to_string()]),
                 }
-                // Keep the typed text so that it can be fixed; Escape gives up.
-                self.editing = Some(Editing { focused: false, ..e });
+            }
+            Action::Ink(page, points) => {
+                let Some(open) = &mut self.doc else { return };
+                let result = add::add_ink(&mut open.doc, page, &[points], f64::from(self.ink_width), rgb(self.color));
+                self.after(result);
+            }
+            Action::Image(page, matrix) => {
+                let (Some(open), Some((picture, _))) = (&mut self.doc, &self.picture) else { return };
+                let result = add::add_image(&mut open.doc, page, matrix, picture);
+                self.after(result);
             }
         }
     }
@@ -532,6 +744,22 @@ impl Peg {
             match (ask, path) {
                 (Ask::Open, Some(path)) => self.open(path),
                 (Ask::SaveAs, Some(path)) => self.save(Some(path)),
+                (Ask::Image, Some(path)) => {
+                    let picture = std::fs::read(&path).map_err(Error::from).and_then(|bytes| Picture::decode(&bytes));
+                    match picture {
+                        Ok(picture) => {
+                            let (w, h, rgba) = picture.preview(1024);
+                            let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                            let texture = ctx.load_texture("picture", image, egui::TextureOptions::LINEAR);
+                            self.picture = Some((picture, texture));
+                        }
+                        Err(e) => self.status = fill(t.cannot_open, &[&file_name(&path), &e.to_string()]),
+                    }
+                    if self.picture.is_none() {
+                        self.tool = Tool::Browse;
+                    }
+                }
+                (Ask::Image, None) if self.picture.is_none() => self.tool = Tool::Browse,
                 (_, None) => {}
             }
         }
