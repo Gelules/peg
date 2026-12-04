@@ -249,8 +249,7 @@ impl Lexer<'_> {
         // One white-space byte separates ID from the data.
         self.pos += 1;
         let data_start = self.pos;
-        if let Some(len) = unfiltered_image_len(dict) {
-            let mut p = data_start + len;
+        if let Some(mut p) = unfiltered_image_len(dict).and_then(|len| data_start.checked_add(len)).filter(|&p| p <= self.data.len()) {
             while self.data.get(p).copied().is_some_and(is_ws) {
                 p += 1;
             }
@@ -303,7 +302,7 @@ fn unfiltered_image_len(dict: &[(Vec<u8>, Item)]) -> Option<usize> {
         };
         (comps, num(b"BPC", b"BitsPerComponent")?)
     };
-    Some(h * (w * comps * bpc).div_ceil(8))
+    h.checked_mul(w.checked_mul(comps)?.checked_mul(bpc)?.div_ceil(8))
 }
 
 fn parse_number(s: &[u8]) -> Option<f64> {
@@ -317,6 +316,9 @@ fn parse_number(s: &[u8]) -> Option<f64> {
     let v: f64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
     Some(if neg { -v } else { v })
 }
+
+/// Arrays and dictionaries nested deeper than this are syntax errors.
+const MAX_DEPTH: usize = 64;
 
 /// Parses a content stream into operations.
 pub fn parse(data: &[u8]) -> Parsed {
@@ -332,6 +334,11 @@ pub fn parse(data: &[u8]) -> Parsed {
             Tok::Name(n) => Operand::Name(n),
             Tok::Str(s) => Operand::Str(s),
             Tok::ArrayOpen | Tok::DictOpen => {
+                // Deeper nesting is malformed, and dropping a deep tree would overflow the stack.
+                if stack.len() >= MAX_DEPTH {
+                    parsed.errors += 1;
+                    continue;
+                }
                 stack.push((span.start, Vec::new(), matches!(tok, Tok::DictOpen)));
                 continue;
             }
@@ -432,6 +439,7 @@ fn inline_image(lx: &mut Lexer<'_>, start: usize) -> Option<Op> {
             Tok::Num(n) => Operand::Num(n),
             Tok::Name(n) => Operand::Name(n),
             Tok::Str(s) => Operand::Str(s),
+            Tok::ArrayOpen | Tok::DictOpen if stack.len() >= MAX_DEPTH => return None,
             Tok::ArrayOpen | Tok::DictOpen => {
                 stack.push((span.start, Vec::new(), matches!(tok, Tok::DictOpen)));
                 continue;
@@ -484,6 +492,18 @@ pub fn write_name(out: &mut Vec<u8>, name: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostile_nesting_and_image_sizes() {
+        // Dropping a deep tree of operands would overflow the stack.
+        let deep = [b"[".repeat(100_000), b"]".repeat(100_000)].concat();
+        assert!(parse(&deep).errors > 0);
+        // Sizes that overflow are not used to skip image data.
+        for data in [&b"BI /W 99999999999999999999 /H 1 /CS /G /BPC 8 ID x EI Q"[..], b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI BI /W 2765 /H 6671516844017921 /CS /G /BPC 8 ID zz EI Q"] {
+            let ops = parse(data).ops;
+            assert_eq!(ops.last().map(|o| o.operator.as_slice()), Some(&b"Q"[..]));
+        }
+    }
 
     fn ops(data: &[u8]) -> Vec<Op> {
         let p = parse(data);

@@ -170,14 +170,18 @@ pub fn add_image(doc: &mut Document, page: usize, matrix: Affine, picture: &Pict
 }
 
 /// Appends a content stream to a page, as one undoable step. The page's own content is put
-/// inside `q` … `Q` first if it leaves the graphics state changed, so that `content` draws in
-/// user space; once wrapped, it is never wrapped again.
+/// inside `q` … `Q` first if it leaves the graphics state changed (closing the `q` it leaves
+/// open too), so that `content` draws in user space; once wrapped, it is never wrapped again.
 fn append(doc: &mut Document, page: usize, content: impl FnOnce(&mut Tx<'_>, ObjectId) -> Result<Vec<u8>>) -> Result<()> {
     let page_id = doc.page_id(page)?;
     doc.edit(|tx| {
-        let clean = TextPage::extract_page(tx.pdf(), page_id)?.clean_end;
+        let text = TextPage::extract_page(tx.pdf(), page_id)?;
+        let clean = text.clean_end;
         // Streams of a page are read as one: start on a new token.
-        let mut data = if clean { b"\n".to_vec() } else { b"\nQ\n".to_vec() };
+        let mut data = b"\n".to_vec();
+        if !clean {
+            data.extend(b"Q\n".repeat(text.open_q + 1));
+        }
         data.extend(content(tx, page_id)?);
         let mut list = match tx.pdf().get_dictionary(page_id)?.get(b"Contents") {
             Ok(Object::Reference(id)) => match tx.pdf().get_object(*id)? {
@@ -253,12 +257,17 @@ mod tests {
 
     #[test]
     fn additions_are_drawn_in_user_space() {
+        if Substitute::sans(&['L']).is_none() {
+            eprintln!("skipped: no installed sans-serif font");
+            return;
+        }
         let mut doc = Document::open(fixture("libreoffice.pdf"), None).unwrap();
         // Make the page content leave its transformation changed.
         let page_id = doc.page_id(0).unwrap();
         doc.edit(|tx| {
             let old = tx.pdf().get_dictionary(page_id)?.get(b"Contents")?.clone();
-            let scale = tx.add(Stream::new(Dictionary::new(), b"2 0 0 2 0 0 cm\n".to_vec()));
+            // A `q` left open after the change, to be closed as well.
+            let scale = tx.add(Stream::new(Dictionary::new(), b"2 0 0 2 0 0 cm q\n".to_vec()));
             tx.get_mut(page_id)?.as_dict_mut()?.set("Contents", vec![Object::Reference(scale), old]);
             Ok(())
         })

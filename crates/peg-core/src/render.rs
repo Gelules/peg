@@ -69,9 +69,12 @@ impl Renderer<'_> {
     pub fn render(&self, page: usize, scale: f32) -> Image {
         let p = &self.pdf.pages()[page];
         let (w, h) = p.render_dimensions();
-        let scale = scale.min(MAX_SIDE / w.max(h).max(1.0)).max(1.0 / w.min(h).max(1e-3));
+        let scale = scale.min(MAX_SIDE / w.max(h).max(1.0));
+        // Each side from 1 to MAX_SIDE pixels, even for degenerate pages (the image is stretched
+        // over the page anyway).
+        let fit = |side: f32| scale.max(1.01 / side.max(1e-3)).min(MAX_SIDE / side.max(1e-3));
         let settings = RenderSettings { force_image_interpolation: true, ..Default::default() };
-        let pixmap = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
+        let pixmap = PixmapSettings { x_scale: fit(w), y_scale: fit(h), bg_color: WHITE };
         let pix = hayro::render(p, &self.cache, &InterpreterSettings::default(), &settings, &pixmap);
         let (width, height) = (pix.width() as usize, pix.height() as usize);
         Image { width, height, rgba: pix.take_rgba8(ImageAlphaType::AlphaPremultiplied) }
@@ -81,8 +84,25 @@ impl Renderer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::tests::fixture;
+    use crate::document::tests::{fixture, pdf_file};
     use hayro::kurbo::Point;
+
+    #[test]
+    fn degenerate_pages_stay_within_texture_limits() {
+        for media in ["0 0 20000 1", "0 0 100000 1", "0 0 1 70000"] {
+            let file = pdf_file(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                &format!("<< /Type /Page /Parent 2 0 R /MediaBox [{media}] >>"),
+            ]);
+            let pages = Pages::new(Arc::new(file), None).unwrap();
+            for scale in [0.05, 1.0, 8.0] {
+                let image = pages.renderer().render(0, scale);
+                let fits = |side: usize| (1..=MAX_SIDE as usize).contains(&side);
+                assert!(fits(image.width) && fits(image.height), "{media} at {scale}: {}x{}", image.width, image.height);
+            }
+        }
+    }
 
     #[test]
     fn renders_a_page() {

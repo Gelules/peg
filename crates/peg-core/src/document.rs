@@ -2,6 +2,7 @@
 //! renderer or written to disk.
 
 use crate::{Error, Result};
+use lopdf::xref::XrefEntry;
 use lopdf::{Dictionary, IncrementalDocument, LoadOptions, Object, ObjectId, Stream};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -50,7 +51,7 @@ impl Document {
         // Lenient loading can silently skip objects it cannot parse; saving such a document
         // in full would lose them, so it is only ever saved as an incremental update.
         let strict_ok = lopdf::Document::load_mem_with_options(&bytes, LoadOptions { strict: true, ..options() }).is_ok();
-        let fragile = !strict_ok || (pdf.was_encrypted() && has_undecodable_flate(&pdf));
+        let fragile = !strict_ok || lost_objects(&pdf) || (pdf.was_encrypted() && has_undecodable_flate(&pdf));
 
         let mut base = lopdf::Document::new();
         base.trailer = pdf.trailer.clone();
@@ -59,7 +60,9 @@ impl Document {
         base.xref_start = pdf.xref_start;
         base.encryption_state = pdf.encryption_state.clone();
 
-        let pages = pdf.get_pages().into_values().collect();
+        // Like the renderer: each page once, and only pages that exist.
+        let mut seen = BTreeSet::new();
+        let pages = pdf.page_iter().filter(|id| pdf.get_dictionary(*id).is_ok() && seen.insert(*id)).collect();
         Ok(Self {
             pdf,
             original: Arc::new(bytes),
@@ -370,10 +373,22 @@ pub(crate) fn stream_data(stream: &Stream) -> Result<Vec<u8>> {
 
 /// Whether some Flate stream fails to inflate (lopdf leaves undecryptable data in place).
 fn has_undecodable_flate(pdf: &lopdf::Document) -> bool {
-    pdf.objects.values().any(|o| match o {
-        Object::Stream(s) => stream_data(s).is_err(),
-        _ => false,
+    pdf.objects.values().filter_map(|o| o.as_stream().ok()).any(|s| {
+        s.filters().is_ok_and(|f| f.first() == Some(&&b"FlateDecode"[..]))
+            // A wrong key fails at the zlib header: the first MiB tells, and nothing is kept.
+            && std::io::copy(&mut flate2::read::ZlibDecoder::new(s.content.as_slice()).take(1 << 20), &mut std::io::sink()).is_err()
     })
+}
+
+/// Whether lopdf dropped objects that the cross-reference table lists, or left a stream unread
+/// (a /Length that does not resolve). It does so silently, even in strict mode, for encrypted
+/// files.
+fn lost_objects(pdf: &lopdf::Document) -> bool {
+    let loaded: BTreeSet<u32> = pdf.objects.keys().map(|id| id.0).collect();
+    let encrypt = pdf.encryption_state.as_ref().and_then(|s| s.encrypt_object_id()).map(|id| id.0);
+    let listed = |(n, e): (&u32, &XrefEntry)| matches!(e, XrefEntry::Normal { .. } | XrefEntry::Compressed { .. }) && Some(*n) != encrypt;
+    pdf.reference_table.entries.iter().any(|entry| listed(entry) && !loaded.contains(entry.0))
+        || pdf.objects.values().any(|o| o.as_stream().is_ok_and(|s| s.start_position.is_some() && s.content.is_empty()))
 }
 
 /// A page's content streams decoded and joined with a newline (ISO 32000-1, 7.8.2).
@@ -392,6 +407,69 @@ pub(crate) mod tests {
 
     pub(crate) fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// A PDF file of these objects, numbered from 1; the first one is the catalog.
+    pub(crate) fn pdf_file(objects: &[&str]) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let (xref, size) = (out.len(), objects.len() + 1);
+        out.extend(format!("xref\n0 {size}\n0000000000 65535 f \n").bytes());
+        for o in offsets {
+            out.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes());
+        out
+    }
+
+    pub(crate) fn stream(dict: &str, data: &str) -> String {
+        format!("<< {dict} /Length {} >>\nstream\n{data}\nendstream", data.len())
+    }
+
+    /// A one-page PDF with this content, where /F1 is Helvetica (not embedded).
+    pub(crate) fn one_page(content: &str) -> Vec<u8> {
+        pdf_file(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &stream("", content),
+        ])
+    }
+
+    #[test]
+    fn damaged_files_are_saved_incrementally() {
+        for name in ["image_only.pdf", "latex_type1.pdf", "libreoffice.pdf", "lualatex_cff.pdf", "lualatex_otf.pdf", "std14_nonembedded.pdf"] {
+            assert!(!Document::open(fixture(name), None).unwrap().is_fragile(), "{name}");
+        }
+        // The content's /Length is an object that does not exist: lopdf leaves the stream empty.
+        let file = pdf_file(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+            "<< /Length 99 0 R >>\nstream\n0 0 100 100 re f\nendstream",
+        ]);
+        assert!(Document::open(file, None).unwrap().is_fragile());
+    }
+
+    #[test]
+    fn pages_are_listed_once_and_only_if_they_exist() {
+        for kids in ["3 0 R 3 0 R 4 0 R", "3 0 R 99 0 R 4 0 R"] {
+            let file = pdf_file(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                &format!("<< /Type /Pages /Kids [{kids}] /Count 3 >>"),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>",
+            ]);
+            let doc = Document::open(file.clone(), None).unwrap();
+            // The same pages as the renderer shows.
+            assert_eq!(doc.page_count(), crate::render::Pages::new(Arc::new(file), None).unwrap().len(), "{kids}");
+            assert_eq!(doc.page_id(1).unwrap(), (4, 0), "{kids}");
+        }
     }
 
     #[test]

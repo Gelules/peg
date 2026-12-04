@@ -97,7 +97,8 @@ fn run(jobs: Receiver<Job>, done: Sender<Done>, ctx: egui::Context) {
             if g != generation || page >= pages.len() || superseded {
                 continue;
             }
-            let img = renderer.render(page, scale);
+            // A renderer panic on one damaged page must not stop the rendering of all others.
+            let Ok(img) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| renderer.render(page, scale))) else { continue };
             let image = egui::ColorImage::from_rgba_premultiplied([img.width, img.height], &img.rgba);
             if done.send(Done { generation, page, scale, image }).is_err() {
                 return;

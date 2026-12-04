@@ -75,6 +75,8 @@ pub struct TextPage {
     /// ends outside any `q` and changes no transformation, clipping or extended graphics state
     /// outside one (colours, line and text state are set by whatever is appended).
     pub clean_end: bool,
+    /// `q` left open at the end of the page content.
+    pub open_q: usize,
 }
 
 impl TextPage {
@@ -91,7 +93,8 @@ impl TextPage {
             pdf,
             fonts: HashMap::new(),
             forms: Vec::new(),
-            out: TextPage { page, version: 0, glyphs: Vec::new(), runs: Vec::new(), contents: HashMap::new(), clean_end: false },
+            form_budget: FORM_BUDGET,
+            out: TextPage { page, version: 0, glyphs: Vec::new(), runs: Vec::new(), contents: HashMap::new(), clean_end: false, open_q: 0 },
         };
         interp.content(Content::Page, data, resources, page, State::default());
         Ok(interp.out)
@@ -180,8 +183,13 @@ struct Interp<'a> {
     fonts: HashMap<ObjectId, Arc<Font>>,
     /// Forms being interpreted, against reference cycles.
     forms: Vec<ObjectId>,
+    /// Bytes of form content still to interpret: forms drawing forms many times would
+    /// otherwise take exponential time and memory.
+    form_budget: usize,
     out: TextPage,
 }
+
+const FORM_BUDGET: usize = 4 << 20;
 
 fn matrix(op: &Op) -> Option<Affine> {
     let mut m = [0.0; 6];
@@ -199,7 +207,9 @@ impl<'a> Interp<'a> {
         let mut changed = false;
         for (i, op) in parsed.ops.iter().enumerate() {
             let n = |k: usize| op.num(k);
-            changed |= saved.is_empty() && matches!(op.operator.as_slice(), b"cm" | b"W" | b"W*" | b"gs");
+            // Text render modes 4 to 7 add the text to the clipping path.
+            let clip = op.is("Tr") && n(0).is_some_and(|m| m >= 4.0);
+            changed |= saved.is_empty() && (clip || matches!(op.operator.as_slice(), b"cm" | b"W" | b"W*" | b"gs"));
             match op.operator.as_slice() {
                 b"q" => saved.push(gs.clone()),
                 b"Q" => gs = saved.pop().unwrap_or(gs),
@@ -256,6 +266,7 @@ impl<'a> Interp<'a> {
         }
         if content == Content::Page {
             self.out.clean_end = saved.is_empty() && !changed && parsed.errors == 0;
+            self.out.open_q = saved.len();
         }
         self.out.contents.insert(content, ContentData { data, ops: parsed.ops, errors: parsed.errors });
     }
@@ -349,6 +360,8 @@ impl<'a> Interp<'a> {
             return;
         }
         let Ok(data) = stream_data(s) else { return };
+        let Some(left) = self.form_budget.checked_sub(data.len()) else { return };
+        self.form_budget = left;
         let m = s.dict.get(b"Matrix").and_then(Object::as_array).ok().filter(|a| a.len() == 6);
         let m = m.map_or(Affine::IDENTITY, |a| Affine::new(std::array::from_fn(|i| font::num(&a[i]).unwrap_or(0.0))));
         let own = font::get(self.pdf, &s.dict, b"Resources").and_then(|o| o.as_dict().ok());
@@ -363,7 +376,39 @@ impl<'a> Interp<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::tests::fixture;
+    use crate::document::tests::{fixture, one_page, pdf_file, stream};
+
+    #[test]
+    fn forms_drawing_forms_are_bounded() {
+        // Objects 5 to 12 are forms, each drawing the next ten times: 10^7 copies of the text
+        // without a budget.
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /X 5 0 R >> >> /Contents 13 0 R >>".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ];
+        for k in 5..=12 {
+            let (resources, data) = match k {
+                12 => ("/Font << /F1 4 0 R >>".to_owned(), "BT /F1 1 Tf (x) Tj ET".to_owned()),
+                _ => (format!("/XObject << /X {} 0 R >>", k + 1), "/X Do ".repeat(10)),
+            };
+            objects.push(stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << {resources} >>"), &data));
+        }
+        objects.push(stream("", "/X Do"));
+        let doc = Document::open(pdf_file(&objects.iter().map(String::as_str).collect::<Vec<_>>()), None).unwrap();
+        let page = TextPage::extract(&doc, 0).unwrap();
+        assert!(!page.runs.is_empty() && page.runs.len() < 1_000_000, "{}", page.runs.len());
+    }
+
+    #[test]
+    fn what_the_page_leaves_open() {
+        let doc = Document::open(one_page("BT /F1 48 Tf 7 Tr 72 100 Td (Clip) Tj ET"), None).unwrap();
+        assert!(!TextPage::extract(&doc, 0).unwrap().clean_end, "text clipping");
+        let doc = Document::open(one_page("2 0 0 2 0 0 cm q q BT /F1 12 Tf (x) Tj ET"), None).unwrap();
+        let page = TextPage::extract(&doc, 0).unwrap();
+        assert!(!page.clean_end && page.open_q == 2);
+    }
 
     fn texts(file: &str) -> (TextPage, Vec<String>) {
         let doc = Document::open(fixture(file), None).unwrap();

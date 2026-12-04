@@ -12,6 +12,7 @@ use peg_core::render::Pages;
 use peg_core::text::TextPage;
 use peg_core::{Document, Error, edit};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
@@ -47,6 +48,8 @@ struct PageTexture {
 struct Editing {
     page: usize,
     target: Target,
+    /// The text when editing started, to tell whether it changed.
+    initial: String,
     text: String,
     focused: bool,
 }
@@ -208,8 +211,9 @@ impl Peg {
         peg
     }
 
+    /// Unsaved changes, counting text typed but not applied yet.
     fn modified(&self) -> bool {
-        self.doc.as_ref().is_some_and(|o| o.doc.is_modified())
+        self.doc.as_ref().is_some_and(|o| o.doc.is_modified()) || self.editing.as_ref().is_some_and(|e| e.text != e.initial)
     }
 
     /// Opens a file, after asking about unsaved changes.
@@ -232,7 +236,9 @@ impl Peg {
         });
         match opened {
             Ok((doc, pages)) => {
-                self.status = if doc.is_signed() {
+                self.status = if doc.page_count() != pages.len() {
+                    self.t.damaged_pages.to_owned()
+                } else if doc.is_signed() {
                     self.t.signed.to_owned()
                 } else if doc.is_fragile() {
                     self.t.fragile.to_owned()
@@ -283,13 +289,35 @@ impl Peg {
     }
 
     fn save(&mut self, path: Option<PathBuf>) {
+        // Text being typed goes in first; if it cannot, nothing is saved.
+        self.commit();
+        if self.editing.is_some() {
+            return;
+        }
         let Some(open) = &mut self.doc else { return };
+        // An unchanged file stays as it is: rewriting it would break a digital signature.
+        if path.is_none() && !open.doc.is_modified() {
+            return;
+        }
         let path = path.unwrap_or_else(|| open.path.clone());
+        // Through a symbolic link, the file it points to is the one replaced.
+        let target = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         // Write next to the target, then rename: a failed save never destroys the file.
-        let tmp = path.with_extension("pdf.peg-tmp");
+        let tmp = target.with_extension("pdf.peg-tmp");
         let result = open.doc.save().and_then(|bytes| {
-            std::fs::write(&tmp, bytes)?;
-            std::fs::rename(&tmp, &path)?;
+            let _ = std::fs::remove_file(&tmp);
+            let mut options = std::fs::OpenOptions::new();
+            // A new file only (never through a link left there), private until complete.
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&tmp)?;
+            file.write_all(&bytes)?;
+            if let Ok(old) = std::fs::metadata(&target) {
+                file.set_permissions(old.permissions())?;
+            }
+            file.sync_all()?;
+            std::fs::rename(&tmp, &target)?;
             Ok(())
         });
         match result {
@@ -415,6 +443,11 @@ impl Peg {
             ];
             for (tool, label) in tools {
                 if ui.selectable_label(self.tool == tool, label).clicked() {
+                    // Text being typed goes in first, as when clicking elsewhere.
+                    self.commit();
+                    if self.editing.is_some() {
+                        continue;
+                    }
                     // Choosing Image again picks another image.
                     if tool == Tool::Image && (self.tool == Tool::Image || self.picture.is_none()) {
                         self.ask(frame, &ctx, Ask::Image);
@@ -468,6 +501,9 @@ impl Peg {
             return;
         };
         let n = open.pages.len();
+        // When the engine and the renderer count pages differently, edits could go to another
+        // page: the document can only be viewed.
+        let tool = if open.doc.page_count() == n { self.tool } else { Tool::Browse };
         if self.fit {
             let widest = (0..n).map(|i| open.pages.size(i).0).fold(1.0, f32::max);
             self.zoom = ((ui.available_width() - 2.0 * GAP - 20.0) / (widest * PT)).clamp(0.1, 8.0);
@@ -499,7 +535,7 @@ impl Peg {
             Image(usize, Affine),
         }
         let mut action = Action::None;
-        let (textures, texts, worker, editing, tool) = (&mut self.textures, &mut self.texts, &mut self.worker, &mut self.editing, self.tool);
+        let (textures, texts, worker, editing) = (&mut self.textures, &mut self.texts, &mut self.worker, &mut self.editing);
         let (stroke, placing, picture) = (&mut self.stroke, &mut self.placing, &self.picture);
         let color = Color32::from_rgb(self.color[0], self.color[1], self.color[2]);
         let (text_size, ink_width) = (self.text_size, self.ink_width);
@@ -670,58 +706,17 @@ impl Peg {
         self.view_rect = output.inner_rect;
         self.page = current;
 
-        let t = self.t;
         match action {
             Action::None => {}
             Action::Type(page, target) => {
-                let text = match (target, self.texts.get(&page)) {
+                let text: String = match (target, self.texts.get(&page)) {
                     (Target::Run(run), Some(Some(text))) => text.run_text(run).into_iter().map(|(c, _)| c).collect(),
                     _ => String::new(),
                 };
-                self.editing = Some(Editing { page, target, text, focused: false });
+                self.editing = Some(Editing { page, target, initial: text.clone(), text, focused: false });
             }
             Action::Cancel => self.editing = None,
-            Action::Commit => {
-                let Some(e) = self.editing.take() else { return };
-                let Some(open) = &mut self.doc else { return };
-                let result = match e.target {
-                    Target::Run(run) => {
-                        let Some(Some(page)) = self.texts.get(&e.page) else { return };
-                        edit::replace_text(&mut open.doc, page, run, &e.text).map(|substitution| match substitution {
-                            Some(s) if !s.exact => {
-                                let font = strip_subset(&page.runs[run].font.base_font);
-                                fill(t.substituted, &[font, &spaced(&s.chars), &s.font])
-                            }
-                            _ => t.edit_text_hint.to_owned(),
-                        })
-                    }
-                    Target::New(_) if e.text.trim().is_empty() => return,
-                    Target::New(p) => {
-                        // Upright on screen whatever the page rotation; the click is the top left.
-                        let to_page = open.pages.to_display(e.page).inverse();
-                        let along = |x: f64, y: f64| (to_page * Point::new(x, y) - to_page * Point::ORIGIN).normalize();
-                        let (right, down) = (along(1.0, 0.0), along(0.0, 1.0));
-                        let size = f64::from(self.text_size);
-                        let origin = p + down * (0.8 * size);
-                        let matrix = Affine::new([right.x, right.y, -down.x, -down.y, origin.x, origin.y]);
-                        add::add_text(&mut open.doc, e.page, matrix, &e.text, size, rgb(self.color)).map(|()| t.add_text_hint.to_owned())
-                    }
-                };
-                match result {
-                    Ok(status) => {
-                        self.status = status;
-                        self.refresh();
-                    }
-                    Err(err) => {
-                        self.status = match (e.target, err) {
-                            (Target::New(_), Error::MissingGlyphs { chars, .. }) => fill(t.no_glyph_added, &[&spaced(&chars)]),
-                            (_, err) => self.error_text(err),
-                        };
-                        // Keep the typed text so that it can be fixed; Escape gives up.
-                        self.editing = Some(Editing { focused: false, ..e });
-                    }
-                }
-            }
+            Action::Commit => self.commit(),
             Action::Ink(page, points) => {
                 let Some(open) = &mut self.doc else { return };
                 let result = add::add_ink(&mut open.doc, page, &[points], f64::from(self.ink_width), rgb(self.color));
@@ -731,6 +726,51 @@ impl Peg {
                 let (Some(open), Some((picture, _))) = (&mut self.doc, &self.picture) else { return };
                 let result = add::add_image(&mut open.doc, page, matrix, picture);
                 self.after(result);
+            }
+        }
+    }
+
+    /// Applies the text being typed, if any. When it cannot be, the text stays for fixing and
+    /// the status says why.
+    fn commit(&mut self) {
+        let t = self.t;
+        let Some(e) = self.editing.take() else { return };
+        let Some(open) = &mut self.doc else { return };
+        let result = match e.target {
+            Target::Run(run) => {
+                let Some(Some(page)) = self.texts.get(&e.page) else { return };
+                edit::replace_text(&mut open.doc, page, run, &e.text).map(|substitution| match substitution {
+                    Some(s) if !s.exact => {
+                        let font = strip_subset(&page.runs[run].font.base_font);
+                        fill(t.substituted, &[font, &spaced(&s.chars), &s.font])
+                    }
+                    _ => t.edit_text_hint.to_owned(),
+                })
+            }
+            Target::New(_) if e.text.trim().is_empty() => return,
+            Target::New(p) => {
+                // Upright on screen whatever the page rotation; the click is the top left.
+                let to_page = open.pages.to_display(e.page).inverse();
+                let along = |x: f64, y: f64| (to_page * Point::new(x, y) - to_page * Point::ORIGIN).normalize();
+                let (right, down) = (along(1.0, 0.0), along(0.0, 1.0));
+                let size = f64::from(self.text_size);
+                let origin = p + down * (0.8 * size);
+                let matrix = Affine::new([right.x, right.y, -down.x, -down.y, origin.x, origin.y]);
+                add::add_text(&mut open.doc, e.page, matrix, &e.text, size, rgb(self.color)).map(|()| t.add_text_hint.to_owned())
+            }
+        };
+        match result {
+            Ok(status) => {
+                self.status = status;
+                self.refresh();
+            }
+            Err(err) => {
+                self.status = match (e.target, err) {
+                    (Target::New(_), Error::MissingGlyphs { chars, .. }) => fill(t.no_glyph_added, &[&spaced(&chars)]),
+                    (_, err) => self.error_text(err),
+                };
+                // Keep the typed text so that it can be fixed; Escape gives up.
+                self.editing = Some(Editing { focused: false, ..e });
             }
         }
     }
@@ -857,7 +897,7 @@ impl eframe::App for Peg {
         }
 
         let title = match &self.doc {
-            Some(o) => format!("{}{} — PEG", if o.doc.is_modified() { "• " } else { "" }, file_name(&o.path)),
+            Some(o) => format!("{}{} — PEG", if self.modified() { "• " } else { "" }, file_name(&o.path)),
             None => "PEG — PDF Editor by Gélules".to_owned(),
         };
         if title != self.title {

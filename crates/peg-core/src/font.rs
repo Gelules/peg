@@ -74,7 +74,8 @@ impl Font {
             [&b"FontFile"[..], b"FontFile2", b"FontFile3"].iter().find_map(|k| get(doc, d, k)?.as_stream().ok())
         });
         let mut font = Font {
-            base_font: name(dict, b"BaseFont"),
+            // The descendant has the PostScript name; a Type0 name may add "-Identity-H".
+            base_font: cid_font.map(|d| name(d, b"BaseFont")).filter(|n| !n.is_empty()).unwrap_or_else(|| name(dict, b"BaseFont")),
             kind,
             vertical: false,
             ascent: descriptor.and_then(|d| get_num(doc, d, b"Ascent")).filter(|a| *a > 0.0).unwrap_or(750.0),
@@ -141,7 +142,7 @@ impl Font {
                         if let Some(g) = usize::try_from(code).ok().and_then(|c| self.glyphs.get_mut(c)) {
                             *g = Glyph::Name(String::from_utf8_lossy(n).into_owned());
                         }
-                        code += 1;
+                        code = code.saturating_add(1);
                     }
                     _ => {}
                 }
@@ -152,7 +153,7 @@ impl Font {
         if let Some(ws) = get(doc, dict, b"Widths").and_then(|o| o.as_array().ok()) {
             for (i, w) in ws.iter().enumerate() {
                 if let Some(w) = num(deref(doc, w)) {
-                    self.widths.insert(first + i as u32, w * scale);
+                    self.widths.insert(first.saturating_add(i as u32), w * scale);
                 }
             }
         } else if let Some(p) = &self.program {
@@ -233,20 +234,22 @@ impl Font {
         }
         if let Some(w) = get(doc, cid_font, b"W").and_then(|o| o.as_array().ok()) {
             let mut i = 0;
+            let mut left = MAX_RANGE_CODES;
             while let Some(first) = w.get(i).and_then(|o| num(deref(doc, o))) {
                 let first = first as u32;
                 match w.get(i + 1).map(|o| deref(doc, o)) {
                     Some(Object::Array(ws)) => {
                         for (k, x) in ws.iter().enumerate() {
                             if let Some(x) = num(deref(doc, x)) {
-                                self.widths.insert(first + k as u32, x);
+                                self.widths.insert(first.saturating_add(k as u32), x);
                             }
                         }
                         i += 2;
                     }
                     Some(last) => {
                         let (Some(last), Some(x)) = (num(last), w.get(i + 2).and_then(|o| num(deref(doc, o)))) else { break };
-                        for c in first..=(last as u32).min(first.saturating_add(0xFFFF)) {
+                        for c in (first..=(last as u32).min(first.saturating_add(0xFFFF))).take(left) {
+                            left -= 1;
                             self.widths.insert(c, x);
                         }
                         i += 3;
@@ -541,6 +544,10 @@ struct CMap {
 
 /// Reads the mappings of a CMap (9.7.5) or ToUnicode CMap (9.10.3) with the content lexer:
 /// the entries of each `begin...`/`end...` section become the operands of the `end...` keyword.
+/// Codes that the ranges of one CMap or one W array may cover in all: a few bytes of ranges
+/// could otherwise ask for millions of entries.
+const MAX_RANGE_CODES: usize = 1 << 17;
+
 fn parse_cmap(data: &[u8]) -> CMap {
     fn code(item: &Item) -> Option<(u32, usize)> {
         match &item.value {
@@ -560,6 +567,7 @@ fn parse_cmap(data: &[u8]) -> CMap {
         _ => None,
     };
     let mut cmap = CMap::default();
+    let mut left = MAX_RANGE_CODES;
     for op in lexer::parse(data).ops {
         let v = &op.operands;
         match op.operator.as_slice() {
@@ -591,7 +599,8 @@ fn parse_cmap(data: &[u8]) -> CMap {
                         }
                         Operand::Str(dst) => {
                             let units = utf16_units(dst);
-                            for (i, c) in range.enumerate() {
+                            for (i, c) in range.enumerate().take(left) {
+                                left -= 1;
                                 let mut u = units.clone();
                                 if let Some(last) = u.last_mut() {
                                     *last = last.wrapping_add(i as u16);
@@ -613,8 +622,9 @@ fn parse_cmap(data: &[u8]) -> CMap {
             b"endcidrange" => {
                 for p in v.chunks_exact(3) {
                     if let (Some((lo, _)), Some((hi, _)), Some(cid)) = (code(&p[0]), code(&p[1]), number(&p[2])) {
-                        for (i, c) in (lo..=hi.min(lo.saturating_add(0xFFFF))).enumerate() {
-                            cmap.cids.insert(c, cid + i as u32);
+                        for (i, c) in (lo..=hi.min(lo.saturating_add(0xFFFF))).enumerate().take(left) {
+                            left -= 1;
+                            cmap.cids.insert(c, cid.saturating_add(i as u32));
                         }
                     }
                 }
@@ -664,6 +674,26 @@ fn name(d: &Dictionary, key: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::document::tests::fixture;
+
+    #[test]
+    fn cmap_ranges_are_bounded() {
+        let mut data = String::from("1 begincodespacerange <00000000> <FFFFFFFF> endcodespacerange\n20 beginbfrange\n");
+        for k in 0..20 {
+            data += &format!("<{k:04X}0000> <{k:04X}FFFF> <0041>\n");
+        }
+        data += "endbfrange\n";
+        assert_eq!(parse_cmap(data.as_bytes()).unicode.len(), MAX_RANGE_CODES);
+        let cmap = parse_cmap(b"1 begincidrange <0000> <0001> 4294967295 endcidrange");
+        assert_eq!(cmap.cids.get(&1), Some(&u32::MAX));
+    }
+
+    #[test]
+    fn composite_fonts_are_named_after_their_descendant() {
+        let mut doc = Document::new();
+        let cid = doc.add_object(lopdf::dictionary! { "Type" => "Font", "Subtype" => "CIDFontType0", "BaseFont" => "ABCDEF+Foo" });
+        let dict = lopdf::dictionary! { "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "ABCDEF+Foo-Identity-H", "DescendantFonts" => vec![cid.into()] };
+        assert_eq!(Font::load(&doc, &dict).base_font, "ABCDEF+Foo");
+    }
 
     /// The font named `base` (without subset tag) on the first page of a fixture that can
     /// encode `sample`: pdfTeX makes one font dictionary per encoding of the same program.

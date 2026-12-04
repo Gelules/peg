@@ -131,7 +131,8 @@ pub fn replace_text(doc: &mut Document, page: &TextPage, run: usize, new_text: &
     // Switching to another font and back needs the name the run's font was selected with.
     let mut substitute = match missing.is_empty() {
         true => None,
-        false if r.font_name.is_empty() => return Err(missing_glyphs()),
+        // U+FFFD stands for a glyph of unknown Unicode, which no other font can draw.
+        false if r.font_name.is_empty() || missing.contains(&'\u{FFFD}') => return Err(missing_glyphs()),
         false => Some(Substitute::find(&r.font, &missing).ok_or_else(missing_glyphs)?),
     };
     let space = r.font.encode(" ").ok();
@@ -179,7 +180,8 @@ pub fn replace_text(doc: &mut Document, page: &TextPage, run: usize, new_text: &
         }
     }
     if op.is("'") || op.is("\"") {
-        code.extend_from_slice(b"T* ");
+        // The string operand of ' may follow the previous operator with no white space.
+        code.extend_from_slice(b" T* ");
     }
 
     let (page_id, which, start) = (page.page, r.content, op.span.start);
@@ -278,6 +280,7 @@ fn shift_following(page: &TextPage, run: usize, check: &TextPage, data: &[u8], n
     let origin = page.glyphs[r.glyphs.start].quad[0];
     let along = |p: Point| (p - origin).dot(dir);
     let old_ops = &page.contents.get(&r.content)?.ops;
+    let shown: Vec<usize> = page.runs.iter().filter(|x| x.content == r.content).map(|x| x.op).collect();
 
     // Runs of the same content on this line, by position.
     let mut line: Vec<(f64, f64, usize)> = page
@@ -303,7 +306,7 @@ fn shift_following(page: &TextPage, run: usize, check: &TextPage, data: &[u8], n
         }
         let x = &page.runs[k];
         // Text drawn where the previous operation of the flow ended moves with it.
-        if !chained(old_ops, x.op, &flow) {
+        if !chained(old_ops, x.op, &flow, &shown) {
             placed.push(k);
         }
         flow.push(x.op);
@@ -356,13 +359,15 @@ fn shift_following(page: &TextPage, run: usize, check: &TextPage, data: &[u8], n
 }
 
 /// Whether operation `op` starts where an operation of `flow` left the pen: no positioning
-/// operator comes between them.
-fn chained(ops: &[Op], op: usize, flow: &[usize]) -> bool {
+/// operator comes between them. `shown` lists the operations that have a run.
+fn chained(ops: &[Op], op: usize, flow: &[usize], shown: &[usize]) -> bool {
     if ops[op].is("'") || ops[op].is("\"") {
         return false;
     }
     for k in (0..op).rev() {
         match ops[k].operator.as_slice() {
+            // Showing no glyph (an empty string, only numbers) moves the pen along the line.
+            b"Tj" | b"TJ" if !shown.contains(&k) => {}
             b"Tj" | b"TJ" | b"'" | b"\"" => return flow.contains(&k),
             b"BT" | b"Td" | b"TD" | b"Tm" | b"T*" => return false,
             _ => {}
@@ -488,7 +493,36 @@ fn normalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::tests::fixture;
+    use crate::document::tests::{fixture, one_page};
+
+    fn run_text(page: &TextPage, r: usize) -> String {
+        page.run_text(r).into_iter().map(|(c, _)| c).collect()
+    }
+
+    fn find_run(page: &TextPage, text: &str) -> usize {
+        (0..page.runs.len()).find(|&r| run_text(page, r) == text).unwrap()
+    }
+
+    #[test]
+    fn quote_operator_right_after_another_operator() {
+        let mut doc = Document::open(one_page("BT /F1 12 Tf 14 TL 72 700 Td (First line)'(Second line)' ET"), None).unwrap();
+        let page = TextPage::extract(&doc, 0).unwrap();
+        replace_text(&mut doc, &page, find_run(&page, "Second line"), "Second LINE").unwrap();
+        let after = TextPage::extract(&doc, 0).unwrap();
+        let y = |text: &str| after.glyphs[after.runs[find_run(&after, text)].glyphs.start].quad[0].y;
+        assert!((y("First line") - y("Second LINE") - 14.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn text_after_a_string_showing_nothing_moves_once() {
+        let mut doc = Document::open(one_page("BT /F1 12 Tf 72 700 Td (Name:) Tj () Tj (Value) Tj ET"), None).unwrap();
+        let page = TextPage::extract(&doc, 0).unwrap();
+        replace_text(&mut doc, &page, find_run(&page, "Name:"), "Name and surname:").unwrap();
+        let after = TextPage::extract(&doc, 0).unwrap();
+        let end = after.glyphs[after.runs[find_run(&after, "Name and surname:")].glyphs.end - 1].quad[1].x;
+        let start = after.glyphs[after.runs[find_run(&after, "Value")].glyphs.start].quad[0].x;
+        assert!((start - end).abs() < 0.01, "Value starts at {start}, the edited text ends at {end}");
+    }
 
     /// Replaces `old` (part of a run's text) by `new` and returns the edited document.
     fn replace(file: &str, old: &str, new: &str) -> Document {
