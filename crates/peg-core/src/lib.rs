@@ -1,8 +1,10 @@
 //! PDF editing engine of PEG (PDF Editor by Gélules).
 
 pub mod document;
+pub mod font;
 pub mod lexer;
 pub mod render;
+pub mod text;
 
 pub use hayro::kurbo;
 
