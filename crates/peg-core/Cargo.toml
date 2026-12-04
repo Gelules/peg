@@ -1,0 +1,19 @@
+[package]
+name = "peg-core"
+description = "PDF editing engine of PEG (PDF Editor by Gélules)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Pre-1.0 crates break their API on every minor release: versions are pinned on purpose.
+[dependencies]
+lopdf = { version = "=0.47.0", default-features = false }
+hayro = "=0.9.0"
+hayro-font = "=0.5.0"
+skrifa = { version = "=0.50.0", features = ["type1"] }
+subsetter = "=0.2.6"
+fontdb = "=0.24.0"
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+log = "0.4"

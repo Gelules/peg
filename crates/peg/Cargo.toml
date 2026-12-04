@@ -1,0 +1,14 @@
+[package]
+name = "peg"
+description = "PEG (PDF Editor by Gélules): a free PDF editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+peg-core = { path = "../peg-core" }
+eframe = "=0.38.0"
+rfd = "=0.18.0"
+sys-locale = "0.3"
+log = "0.4"

@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/peg-core", "crates/peg"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.95"
+
+[profile.dev.package."*"]
+# PDF rendering and font parsing are painfully slow unoptimized.
+opt-level = 2
